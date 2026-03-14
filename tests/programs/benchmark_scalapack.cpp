@@ -1,8 +1,8 @@
 #include <mpi.h>
 
 #include <array>
+#include <chrono>
 #include <complex>
-#include <fstream>
 #include <iomanip>
 #include <iostream>
 #include <memory>
@@ -16,8 +16,6 @@
 #include "mpi_util/mpi_init_handle.hpp"
 #include "spla/matrix_distribution.hpp"
 #include "spla/spla.hpp"
-#include "timing/rt_graph.hpp"
-#include "timing/timing.hpp"
 
 extern "C" {
 
@@ -82,7 +80,7 @@ static void call_pdgemr2d(int m, int n, double* a, int ia, int ja, int* desca, d
 }
 
 template <typename T>
-void run_gemm(const std::shared_ptr<spla::Allocator<spla::MemLoc::Host>>& allocator,
+std::pair<double, double> run_gemm(const std::shared_ptr<spla::Allocator<spla::MemLoc::Host>>& allocator,
               spla::Context& ctx, int globalRows, int colsA, int colsB, int blacsBlockSize,
               int numRepeats) {
   int worldRank, worldSize;
@@ -98,8 +96,6 @@ void run_gemm(const std::shared_ptr<spla::Allocator<spla::MemLoc::Host>>& alloca
   spla::Buffer<T, spla::MemLoc::Host> B(allocator, maxRowsPerRank * colsB);
   spla::Buffer<T, spla::MemLoc::Host> C(allocator, maxRowsC * colsB);
 
-  rt_graph::Timer timer;
-
   auto arrayDesc = spla::MatrixDistribution::create_blacs_block_cyclic(
       MPI_COMM_WORLD, 'R', worldSize, 1, blacsBlockSize, blacsBlockSize);
 
@@ -107,13 +103,13 @@ void run_gemm(const std::shared_ptr<spla::Allocator<spla::MemLoc::Host>>& alloca
   spla::pgemm_ssb(colsA, colsB, localNumRows, SPLA_OP_CONJ_TRANSPOSE, 1.0, A.data(), localNumRows,
                   B.data(), localNumRows, 0.0, C.data(), maxRowsC, 0, 0, arrayDesc, ctx);
 
-  START_TIMING("spla - host memory");
+  auto splaStart = std::chrono::high_resolution_clock::now();
   for (int r = 0; r < numRepeats; ++r) {
-    SCOPED_TIMING("multiply");
     spla::pgemm_ssb(colsA, colsB, localNumRows, SPLA_OP_CONJ_TRANSPOSE, 1.0, A.data(), localNumRows,
                     B.data(), localNumRows, 0.0, C.data(), maxRowsC, 0, 0, arrayDesc, ctx);
   }
-  STOP_TIMING("spla - host memory");
+  auto splaEnd = std::chrono::high_resolution_clock::now();
+  double splaElapsed = std::chrono::duration<double>(splaEnd - splaStart).count();
 
   std::array<int, 9> descA{0, 0, 0, 0, 0, 0, 0, 0, 0};
   std::array<int, 9> descB{0, 0, 0, 0, 0, 0, 0, 0, 0};
@@ -132,16 +128,18 @@ void run_gemm(const std::shared_ptr<spla::Allocator<spla::MemLoc::Host>>& alloca
   call_pgemm('C', 'N', colsA, colsB, globalRows, 1.0, A.data(), 1, 1, descA.data(), B.data(), 1, 1,
              descB.data(), 0.0, C.data(), 1, 1, descC.data());
 
-  START_TIMING("ScaLAPACK");
+  auto scalapackStart = std::chrono::high_resolution_clock::now();
   for (int r = 0; r < numRepeats; ++r) {
-    SCOPED_TIMING("multiply");
     call_pgemm('C', 'N', colsA, colsB, globalRows, 1.0, A.data(), 1, 1, descA.data(), B.data(), 1,
                1, descB.data(), 0.0, C.data(), 1, 1, descC.data());
   }
-  STOP_TIMING("ScaLAPACK");
+  auto scalapackEnd = std::chrono::high_resolution_clock::now();
+  double scalapackElapsed = std::chrono::duration<double>(scalapackEnd - scalapackStart).count();
 
   Cblacs_gridexit(grid);
   Cfree_blacs_system_handle(blacsCtx);
+
+  return {splaElapsed, scalapackElapsed};
 }
 
 int main(int argc, char** argv) {
@@ -154,12 +152,10 @@ int main(int argc, char** argv) {
   int blacsBlockSize = 256;
   std::string procName;
   std::string typeName;
-  std::string outputFileName;
   int lengthTarget = 256;
 
   CLI::App app{"spla benchmark"};
   app.add_option("-r", repeats, "Number of repeats")->default_val("100");
-  app.add_option("-o", outputFileName, "Output file name")->default_val("timers.json");
   app.add_option("-n", colsB, "Number of columns in C")->required();
   app.add_option("-m", colsA, "Number of rows in C")->required();
   app.add_option("-k", rows, "Number of rows in A and B")->required();
@@ -185,35 +181,41 @@ int main(int argc, char** argv) {
 
   spla::AllocatorCollection allocators;
 
+  std::pair<double, double> elapsed;
+
   if (ctx.processing_unit() == SPLA_PU_GPU) {
 #if defined(SPLA_CUDA) || defined(SPLA_ROCM)
     if (typeName == "scalar")
-      run_gemm<double>(allocators.pinned(), ctx, rows, colsA, colsB, blacsBlockSize, repeats);
+      elapsed = run_gemm<double>(allocators.pinned(), ctx, rows, colsA, colsB, blacsBlockSize, repeats);
     else
-      run_gemm<std::complex<double>>(allocators.pinned(), ctx, rows, colsA, colsB, blacsBlockSize,
+      elapsed = run_gemm<std::complex<double>>(allocators.pinned(), ctx, rows, colsA, colsB, blacsBlockSize,
                                      repeats);
 #else
     throw spla::GPUSupportError();
 #endif
   } else {
     if (typeName == "scalar")
-      run_gemm<double>(allocators.host(), ctx, rows, colsA, colsB, blacsBlockSize, repeats);
+      elapsed = run_gemm<double>(allocators.host(), ctx, rows, colsA, colsB, blacsBlockSize, repeats);
     else
-      run_gemm<std::complex<double>>(allocators.host(), ctx, rows, colsA, colsB, blacsBlockSize,
+      elapsed = run_gemm<std::complex<double>>(allocators.host(), ctx, rows, colsA, colsB, blacsBlockSize,
                                      repeats);
   }
 
-  int worldRank;
+  int worldRank, worldSize;
   MPI_Comm_rank(MPI_COMM_WORLD, &worldRank);
+  MPI_Comm_size(MPI_COMM_WORLD, &worldSize);
   if (worldRank == 0) {
-    std::cout << "Context memory usage:" << std::endl;
-    std::cout << ctx.allocated_memory_host() / 1000000 << " MB host memory" << std::endl;
-    std::cout << ctx.allocated_memory_pinned() / 1000000 << " MB pinned host memory" << std::endl;
-    std::cout << ctx.allocated_memory_gpu() / 1000000 << " MB gpu memory" << std::endl;
-    auto result = spla::timing::GlobalTimer.process();
-    std::cout << result.print() << std::endl;
-    std::ofstream file(outputFileName);
-    file << result.json();
+    auto [splaElapsed, scalapackElapsed] = elapsed;
+    double opsPerGemm = (typeName == "complex") ? 8.0 : 2.0;
+    double flops = opsPerGemm * static_cast<double>(colsA) * static_cast<double>(colsB) * static_cast<double>(rows) * repeats;
+
+    double splaGflops = flops / splaElapsed / 1e9;
+    std::cout << "SPLA GFLOP/s: " << splaGflops << std::endl;
+    std::cout << "SPLA GFLOP/s per rank: " << splaGflops / worldSize << std::endl;
+
+    double scalapackGflops = flops / scalapackElapsed / 1e9;
+    std::cout << "ScaLAPACK GFLOP/s: " << scalapackGflops << std::endl;
+    std::cout << "ScaLAPACK GFLOP/s per rank: " << scalapackGflops / worldSize << std::endl;
   }
 
   return 0;

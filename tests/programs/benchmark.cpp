@@ -1,5 +1,6 @@
 #include <mpi.h>
 
+#include <chrono>
 #include <cmath>
 #include <complex>
 #include <fstream>
@@ -20,11 +21,9 @@
 #include "spla/matrix_distribution.hpp"
 #include "spla/spla.hpp"
 #include "spla/types.h"
-#include "timing/rt_graph.hpp"
-#include "timing/timing.hpp"
 
 template <typename T, spla::MemLoc LOCATION>
-void run_pgemm_ssb(const std::shared_ptr<spla::Allocator<LOCATION>>& allocator, spla::Context& ctx,
+double run_pgemm_ssb(const std::shared_ptr<spla::Allocator<LOCATION>>& allocator, spla::Context& ctx,
                    int m, int n, int k, int blacsBlockSize, int numRepeats) {
   int worldRank, worldSize;
   MPI_Comm_rank(MPI_COMM_WORLD, &worldRank);
@@ -45,8 +44,6 @@ void run_pgemm_ssb(const std::shared_ptr<spla::Allocator<LOCATION>>& allocator, 
   const T alpha = 2.0;
   const T beta = 0.0;
 
-  rt_graph::Timer timer;
-
   auto arrayDesc = spla::MatrixDistribution::create_blacs_block_cyclic(
       MPI_COMM_WORLD, 'R', blockRows, blockCols, blacsBlockSize, blacsBlockSize);
 
@@ -55,19 +52,19 @@ void run_pgemm_ssb(const std::shared_ptr<spla::Allocator<LOCATION>>& allocator, 
                   localNumRows, B.size() ? B.data() : nullptr, localNumRows, beta,
                   C.size() ? C.data() : nullptr, maxRowsC, 0, 0, arrayDesc, ctx);
 
-  START_TIMING("spla");
+  auto start = std::chrono::high_resolution_clock::now();
   for (int r = 0; r < numRepeats; ++r) {
-    SCOPED_TIMING("pgemm_ssb");
     spla::pgemm_ssb(m, n, localNumRows, SPLA_OP_CONJ_TRANSPOSE, alpha,
                     A.size() ? A.data() : nullptr, localNumRows, B.size() ? B.data() : nullptr,
                     localNumRows, beta, C.size() ? C.data() : nullptr, maxRowsC, 0, 0, arrayDesc,
                     ctx);
   }
-  STOP_TIMING("spla");
+  auto end = std::chrono::high_resolution_clock::now();
+  return std::chrono::duration<double>(end - start).count();
 }
 
 template <typename T, spla::MemLoc LOCATION>
-void run_pgemm_sbs(const std::shared_ptr<spla::Allocator<LOCATION>>& allocator, spla::Context& ctx,
+double run_pgemm_sbs(const std::shared_ptr<spla::Allocator<LOCATION>>& allocator, spla::Context& ctx,
                    int m, int n, int k, int blacsBlockSize, int numRepeats) {
   int worldRank, worldSize;
   MPI_Comm_rank(MPI_COMM_WORLD, &worldRank);
@@ -88,8 +85,6 @@ void run_pgemm_sbs(const std::shared_ptr<spla::Allocator<LOCATION>>& allocator, 
   const T alpha = 2.0;
   const T beta = 0.0;
 
-  rt_graph::Timer timer;
-
   auto arrayDesc = spla::MatrixDistribution::create_blacs_block_cyclic(
       MPI_COMM_WORLD, 'R', blockRows, blockCols, blacsBlockSize, blacsBlockSize);
 
@@ -98,14 +93,14 @@ void run_pgemm_sbs(const std::shared_ptr<spla::Allocator<LOCATION>>& allocator, 
                   B.size() ? B.data() : nullptr, maxRowsB, 0, 0, arrayDesc, beta,
                   C.size() ? C.data() : nullptr, localNumRows, ctx);
 
-  START_TIMING("spla");
+  auto start = std::chrono::high_resolution_clock::now();
   for (int r = 0; r < numRepeats; ++r) {
-    SCOPED_TIMING("pgemm_sbs");
     spla::pgemm_sbs(localNumRows, n, k, alpha, A.size() ? A.data() : nullptr, localNumRows,
                     B.size() ? B.data() : nullptr, maxRowsB, 0, 0, arrayDesc, beta,
                     C.size() ? C.data() : nullptr, localNumRows, ctx);
   }
-  STOP_TIMING("spla");
+  auto end = std::chrono::high_resolution_clock::now();
+  return std::chrono::duration<double>(end - start).count();
 }
 
 int main(int argc, char** argv) {
@@ -170,26 +165,28 @@ int main(int argc, char** argv) {
 
   spla::AllocatorCollection allocators;
 
+  double elapsed = 0.0;
+
   if (funcName == "ssb") {
     if (procName == "cpu") {
       if (typeName == "scalar")
-        run_pgemm_ssb<double>(allocators.host(), ctx, m, n, k, blacsBlockSize, repeats);
+        elapsed = run_pgemm_ssb<double>(allocators.host(), ctx, m, n, k, blacsBlockSize, repeats);
       else
-        run_pgemm_ssb<std::complex<double>>(allocators.host(), ctx, m, n, k, blacsBlockSize,
+        elapsed = run_pgemm_ssb<std::complex<double>>(allocators.host(), ctx, m, n, k, blacsBlockSize,
                                             repeats);
     }
 #if defined(SPLA_CUDA) || defined(SPLA_ROCM)
     else if (procName == "gpu") {
       if (typeName == "scalar")
-        run_pgemm_ssb<double>(allocators.pinned(),ctx, m, n, k, blacsBlockSize, repeats);
+        elapsed = run_pgemm_ssb<double>(allocators.pinned(),ctx, m, n, k, blacsBlockSize, repeats);
       else
-        run_pgemm_ssb<std::complex<double>>(allocators.pinned(),ctx, m, n, k, blacsBlockSize,
+        elapsed = run_pgemm_ssb<std::complex<double>>(allocators.pinned(),ctx, m, n, k, blacsBlockSize,
                                                                    repeats);
     } else if (procName == "gpu-gpu") {
       if (typeName == "scalar")
-        run_pgemm_ssb<double>(allocators.gpu(),ctx, m, n, k, blacsBlockSize, repeats);
+        elapsed = run_pgemm_ssb<double>(allocators.gpu(),ctx, m, n, k, blacsBlockSize, repeats);
       else
-        run_pgemm_ssb<std::complex<double>>(allocators.gpu(),ctx, m, n, k, blacsBlockSize,
+        elapsed = run_pgemm_ssb<std::complex<double>>(allocators.gpu(),ctx, m, n, k, blacsBlockSize,
                                                                 repeats);
     }
 #else
@@ -200,23 +197,23 @@ int main(int argc, char** argv) {
   } else {
     if (procName == "cpu") {
       if (typeName == "scalar")
-        run_pgemm_sbs<double>(allocators.host(), ctx, m, n, k, blacsBlockSize, repeats);
+        elapsed = run_pgemm_sbs<double>(allocators.host(), ctx, m, n, k, blacsBlockSize, repeats);
       else
-        run_pgemm_sbs<std::complex<double>>(allocators.host(), ctx, m, n, k, blacsBlockSize,
+        elapsed = run_pgemm_sbs<std::complex<double>>(allocators.host(), ctx, m, n, k, blacsBlockSize,
                                             repeats);
     }
 #if defined(SPLA_CUDA) || defined(SPLA_ROCM)
     else if (procName == "gpu") {
       if (typeName == "scalar")
-        run_pgemm_sbs<double>(allocators.pinned(), ctx, m, n, k, blacsBlockSize, repeats);
+        elapsed = run_pgemm_sbs<double>(allocators.pinned(), ctx, m, n, k, blacsBlockSize, repeats);
       else
-        run_pgemm_sbs<std::complex<double>>(allocators.pinned(), ctx, m, n, k, blacsBlockSize,
+        elapsed = run_pgemm_sbs<std::complex<double>>(allocators.pinned(), ctx, m, n, k, blacsBlockSize,
                                             repeats);
     } else if (procName == "gpu-gpu") {
       if (typeName == "scalar")
-        run_pgemm_sbs<double>(allocators.gpu(), ctx, m, n, k, blacsBlockSize, repeats);
+        elapsed = run_pgemm_sbs<double>(allocators.gpu(), ctx, m, n, k, blacsBlockSize, repeats);
       else
-        run_pgemm_sbs<std::complex<double>>(allocators.gpu(), ctx, m, n, k, blacsBlockSize,
+        elapsed = run_pgemm_sbs<std::complex<double>>(allocators.gpu(), ctx, m, n, k, blacsBlockSize,
                                             repeats);
     }
 #else
@@ -227,14 +224,11 @@ int main(int argc, char** argv) {
   }
 
   if (worldRank == 0) {
-    std::cout << "Context memory usage:" << std::endl;
-    std::cout << ctx.allocated_memory_host() / 1000000 << " MB host memory" << std::endl;
-    std::cout << ctx.allocated_memory_pinned() / 1000000 << " MB pinned host memory" << std::endl;
-    std::cout << ctx.allocated_memory_gpu() / 1000000 << " MB gpu memory" << std::endl;
-    auto result = spla::timing::GlobalTimer.process();
-    std::cout << result.print() << std::endl;
-    std::ofstream file(outputFileName);
-    file << result.json();
+    double opsPerGemm = (typeName == "complex") ? 8.0 : 2.0;
+    double flops = opsPerGemm * static_cast<double>(m) * static_cast<double>(n) * static_cast<double>(k) * repeats;
+    double gflops = flops / elapsed / 1e9;
+    std::cout << "GFLOP/s: " << gflops << std::endl;
+    std::cout << "GFLOP/s per rank: " << gflops / worldSize << std::endl;
   }
 
   return 0;
